@@ -6,9 +6,7 @@ from pydantic import BaseModel, Field
 from typing import List, Optional
 from datetime import datetime, timedelta
 import jwt
-import bcrypt
 import os
-import base64
 import uuid
 from dotenv import load_dotenv
 
@@ -19,23 +17,23 @@ app = FastAPI(title="Elite Review System", version="1.0.0")
 # CORS Configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure for production
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# MongoDB Connection
-MONGO_URL = os.getenv( "MONGO_URL", "mongodb://localhost:27017")
-DB_NAME = os.getenv ("DB_NAME", "elite_reviews")
-JWT_SECRET = os.getenv ("JWT_SECRET", "your-secret-key")
-ADMIN_PASSWORD_HASH = os.getenv ("ADMIN_PASSWORD_HASH", "$2b$12$lvUt1Pz7Kc2xQ2ELAVXcG.fP14ZgbzY28PGWvLwGMGH6jEzNR2IGu")  # "admin123"
+# MongoDB and Env Variables
+MONGO_URL = os.getenv("MONGO_URL", "mongodb://localhost:27017")
+DB_NAME = os.getenv("DB_NAME", "elite_reviews")
+JWT_SECRET = os.getenv("JWT_SECRET", "your-secret-key")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "davnewsml")
 
 client = AsyncIOMotorClient(MONGO_URL)
 db = client[DB_NAME]
 security = HTTPBearer()
 
-# Models
+# MODELS
 class AdminLogin(BaseModel):
     password: str
 
@@ -100,7 +98,7 @@ class HeroImage(BaseModel):
     is_active: bool = True
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
-# Auth Functions
+# AUTH FUNCTIONS
 def create_access_token(data: dict):
     to_encode = data.copy()
     expire = datetime.utcnow() + timedelta(hours=24)
@@ -117,10 +115,10 @@ def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
     except jwt.JWTError:
         raise HTTPException(status_code=401, detail="Invalid token")
 
-# Auth Endpoints
+# AUTH ENDPOINTS
 @app.post("/api/admin/login", response_model=TokenResponse)
 async def admin_login(login_data: AdminLogin):
-    if bcrypt.checkpw(login_data.password.encode('utf-8'), ADMIN_PASSWORD_HASH.encode('utf-8')):
+    if login_data.password == ADMIN_PASSWORD:
         access_token = create_access_token(data={"sub": "admin"})
         return {"access_token": access_token, "token_type": "bearer"}
     raise HTTPException(status_code=401, detail="Invalid credentials")
@@ -129,7 +127,7 @@ async def admin_login(login_data: AdminLogin):
 async def verify_admin(token_data: dict = Depends(verify_token)):
     return {"message": "Token valid", "user": token_data}
 
-# Review Endpoints
+# REVIEW ENDPOINTS
 @app.post("/api/reviews", response_model=Review)
 async def create_review(review_data: ReviewCreate):
     review = Review(**review_data.dict())
@@ -139,8 +137,14 @@ async def create_review(review_data: ReviewCreate):
 @app.get("/api/reviews", response_model=List[Review])
 async def get_reviews(featured_only: bool = False):
     query = {"is_featured": True} if featured_only else {}
-    reviews = await db.reviews.find(query).sort("created_at", -1).to_list(1000)
-    return [Review(**review) for review in reviews]
+    reviews_data = await db.reviews.find(query).sort("created_at", -1).to_list(1000)
+    reviews = []
+    for review in reviews_data:
+        try:
+            reviews.append(Review(**review))
+        except Exception as e:
+            print(f"Skipping invalid review: {e}")
+    return reviews
 
 @app.get("/api/reviews/{review_id}", response_model=Review)
 async def get_review(review_id: str):
@@ -153,7 +157,7 @@ async def get_review(review_id: str):
 async def update_review(review_id: str, review_data: ReviewUpdate, token_data: dict = Depends(verify_token)):
     update_data = {k: v for k, v in review_data.dict().items() if v is not None}
     update_data["updated_at"] = datetime.utcnow()
-    
+
     result = await db.reviews.update_one({"id": review_id}, {"$set": update_data})
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Review not found")
@@ -166,12 +170,11 @@ async def delete_review(review_id: str, token_data: dict = Depends(verify_token)
         raise HTTPException(status_code=404, detail="Review not found")
     return {"message": "Review deleted successfully"}
 
-# Site Content Endpoints
+# SITE CONTENT ENDPOINTS
 @app.get("/api/site-content", response_model=SiteContent)
 async def get_site_content():
     content = await db.site_content.find_one()
     if not content:
-        # Create default content
         default_content = SiteContent()
         await db.site_content.insert_one(default_content.dict())
         return default_content
@@ -181,16 +184,13 @@ async def get_site_content():
 async def update_site_content(content_data: SiteContentUpdate, token_data: dict = Depends(verify_token)):
     update_data = {k: v for k, v in content_data.dict().items() if v is not None}
     update_data["updated_at"] = datetime.utcnow()
-    
     await db.site_content.update_one({}, {"$set": update_data}, upsert=True)
     return {"message": "Site content updated successfully"}
 
-# Hero Images Endpoints
+# HERO IMAGES
 @app.post("/api/hero-images")
 async def upload_hero_image(title: str, image_data: str, token_data: dict = Depends(verify_token)):
-    # Deactivate other images
     await db.hero_images.update_many({}, {"$set": {"is_active": False}})
-    
     hero_image = HeroImage(title=title, image_data=image_data)
     await db.hero_images.insert_one(hero_image.dict())
     return {"message": "Hero image uploaded successfully", "id": hero_image.id}
@@ -200,7 +200,7 @@ async def get_hero_images():
     images = await db.hero_images.find({"is_active": True}).sort("created_at", -1).to_list(10)
     return [HeroImage(**img) for img in images]
 
-# Stats Endpoint
+# STATS
 @app.get("/api/stats")
 async def get_stats(token_data: dict = Depends(verify_token)):
     total_reviews = await db.reviews.count_documents({})
@@ -210,7 +210,7 @@ async def get_stats(token_data: dict = Depends(verify_token)):
     ]
     avg_rating_result = await db.reviews.aggregate(avg_rating_pipeline).to_list(1)
     avg_rating = round(avg_rating_result[0]["avg_rating"], 1) if avg_rating_result else 0
-    
+
     return {
         "total_reviews": total_reviews,
         "featured_reviews": featured_reviews,
